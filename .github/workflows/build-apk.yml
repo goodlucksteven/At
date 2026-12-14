@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+
   workflow_dispatch:
     inputs:
       repository:
@@ -15,9 +16,13 @@ on:
         required: true
         default: "main"
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout Builder
@@ -41,27 +46,106 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          cache: true
+          cache-dependency-path: app/pubspec.lock
 
       - name: Prepare Android project
         working-directory: app
+        shell: bash
         run: |
+          set -euo pipefail
+
           if [ ! -f pubspec.yaml ]; then
-            echo "::error::The selected source is not a Flutter app (pubspec.yaml is missing)."
+            echo "::error::pubspec.yaml is missing."
             exit 1
           fi
+
           if [ ! -d android/app ]; then
             flutter create --platforms=android .
           fi
 
-      - name: Configure Android Signing
+          if [ ! -f android/gradlew ]; then
+            echo "::error::Android Gradle wrapper is missing."
+            exit 1
+          fi
+
+      - name: Install Dependencies
         working-directory: app
+        run: flutter pub get
+
+      - name: Patch video_thumbnail Android Gradle compatibility
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+
+          pub_cache = Path.home() / ".pub-cache/hosted/pub.dev"
+          candidates = sorted(
+              pub_cache.glob("video_thumbnail-*/android/build.gradle")
+          )
+
+          if not candidates:
+              raise SystemExit(
+                  "::error::video_thumbnail Android build.gradle not found"
+              )
+
+          gradle_file = candidates[-1]
+          text = gradle_file.read_text()
+
+          # Replace obsolete JCenter repositories.
+          text = text.replace("jcenter()", "mavenCentral()")
+
+          # Remove the old package-local AGP buildscript pin.
+          start = text.find("buildscript {")
+          marker = text.find("rootProject.allprojects", start)
+
+          if start != -1 and marker != -1:
+              text = text[:start] + text[marker:]
+
+          gradle_file.write_text(text)
+
+          print(f"Patched dependency: {gradle_file}")
+          print(gradle_file.read_text())
+          PY
+
+      - name: Validate Android Signing Secrets
+        shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          set -euo pipefail
+
+          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Required signing secret $name is missing."
+              exit 1
+            fi
+          done
+
+      - name: Configure Android Signing
+        working-directory: app
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          printf '%s' "$KEYSTORE_BASE64" \
+            | base64 --decode > android/app/upload-keystore.jks
+
+          keytool -list \
+            -keystore android/app/upload-keystore.jks \
+            -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS"
 
           cat > android/key.properties <<EOF
           storePassword=$STORE_PASSWORD
@@ -70,17 +154,36 @@ jobs:
           storeFile=upload-keystore.jks
           EOF
 
-      - name: Install Dependencies
-        working-directory: app
-        run: flutter pub get
-
       - name: Build Release APK
         working-directory: app
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          flutter doctor -v
+          flutter build apk --release
+
+      - name: Verify APK
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::Release APK was not generated."
+            exit 1
+          fi
+
+          ls -lh "$APK"
+          sha256sum "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AI-fun-release-APK
           path: app/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
           retention-days: 7
+          
