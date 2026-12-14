@@ -7,7 +7,7 @@ on:
       repository:
         description: "Source repository (owner/repo)"
         required: true
-        default: "YOUR_ACCOUNT/AI.fun"
+        default: "happyiyate-hash/AI.fun-"
       branch:
         description: "Branch to build"
         required: true
