@@ -31,15 +31,11 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      # --------------------------------------------------
-      # 1. Check out the APK Builder repository
-      # --------------------------------------------------
+      # 1. Check out APK Builder repository
       - name: Check out APK Builder
         uses: actions/checkout@v4
 
-      # --------------------------------------------------
-      # 2. Download the actual AI.fun source repository
-      # --------------------------------------------------
+      # 2. Check out actual AI.fun source
       - name: Check out AI.fun source
         uses: actions/checkout@v4
         with:
@@ -49,146 +45,52 @@ jobs:
           path: app
           persist-credentials: false
 
-      # --------------------------------------------------
-      # 3. Java
-      # --------------------------------------------------
+      # 3. Set up Java
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      # --------------------------------------------------
-      # 4. Flutter
-      # --------------------------------------------------
+      # 4. Set up Flutter
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      # --------------------------------------------------
-      # 5. Fix MainActivity compatibility
-      #
-      # Supports both:
-      # class MainActivity : FlutterActivity()
-      # class MainActivity : FlutterActivity() {
-      #
-      # Avoids brittle exact-string replacement.
-      # --------------------------------------------------
-      - name: Fix generated MainActivity compatibility
+      # 5. Validate Python preparation scripts
+      # The old regex-based MainActivity patch is removed.
+      # MainActivity compatibility must be handled by the
+      # source preparation script, not by rewriting Python code.
+      - name: Validate Android preparation scripts
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          path = Path("scripts/configure_admob.py")
-
-          if not path.is_file():
-              raise SystemExit(f"Missing script: {path}")
-
-          source = path.read_text(encoding="utf-8")
-
-          # Find the original class compatibility check without
-          # depending on the exact escaping of its regex string.
-          check_pattern = re.compile(
-              r"(?m)^(?P<indent>[ \t]*)"
-              r"class_match\s*=\s*re\.search\([^\n]*\)\s*\n"
-              r"(?P=indent)if not class_match:\s*\n"
-              r"(?P=indent)[ \t]+raise SystemExit\([^\n]*\)\s*"
+          required_scripts=(
+            scripts/configure_admob.py
+            scripts/circleci_prepare_android.sh
+            scripts/configure_android_signing.py
+            scripts/patch_video_player_scrubbing.py
           )
 
-          replacement = '''\\g<indent>class_match = re.search(
-          \\g<indent>    r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)[ \\\\t]*(\\\\{)?",
-          \\g<indent>    activity_text,
-          \\g<indent>)
-          \\g<indent>if not class_match:
-          \\g<indent>    raise SystemExit(
-          \\g<indent>        "Unsupported MainActivity structure; expected "
-          \\g<indent>        "MainActivity : FlutterActivity()"
-          \\g<indent>    )
-          \\g<indent>
-          \\g<indent>has_class_body = bool(class_match.group(1))
-          \\g<indent>insertion_point = class_match.end()
-          \\g<indent>
-          \\g<indent>if not has_class_body:
-          \\g<indent>    activity_text = (
-          \\g<indent>        activity_text[:class_match.end()]
-          \\g<indent>        + " {"
-          \\g<indent>        + activity_text[class_match.end():]
-          \\g<indent>    )
-          \\g<indent>    insertion_point += 2
-          '''
+          for script in "${required_scripts[@]}"; do
+            if [[ ! -f "$script" ]]; then
+              echo "Missing required script: $script"
+              exit 1
+            fi
+          done
 
-          source, check_count = check_pattern.subn(
-              replacement,
-              source,
-              count=1,
-          )
+          python3 -m py_compile \
+            scripts/configure_admob.py \
+            scripts/configure_android_signing.py \
+            scripts/patch_video_player_scrubbing.py
 
-          if check_count == 0:
-              if (
-                  "has_class_body = bool(class_match.group(1))" not in source
-                  or "insertion_point = class_match.end()" not in source
-              ):
-                  raise SystemExit(
-                      "Could not identify the MainActivity compatibility "
-                      "check. The source script has a different structure."
-                  )
-              print("MainActivity compatibility check is already patched.")
+          echo "Android preparation scripts passed syntax validation."
 
-          else:
-              print("MainActivity compatibility check patched.")
-
-          # Replace the original method insertion statement.
-          insertion_pattern = re.compile(
-              r"(?m)^(?P<indent>[ \t]*)"
-              r"activity_text\s*=\s*activity_text"
-              r"\[:class_match\.end\(\)\]\s*\+\s*methods\s*\+\s*"
-              r"activity_text\[class_match\.end\(\):\]\s*$"
-          )
-
-          insertion_replacement = '''\\g<indent>activity_text = (
-          \\g<indent>    activity_text[:insertion_point]
-          \\g<indent>    + methods
-          \\g<indent>    + activity_text[insertion_point:]
-          \\g<indent>)
-          \\g<indent>
-          \\g<indent>if not has_class_body:
-          \\g<indent>    activity_text = activity_text.rstrip() + "\\\\n}\\\\n"'''
-
-          source, insertion_count = insertion_pattern.subn(
-              insertion_replacement,
-              source,
-              count=1,
-          )
-
-          if insertion_count == 0:
-              if (
-                  "activity_text[:insertion_point]" not in source
-                  or "if not has_class_body:" not in source
-              ):
-                  raise SystemExit(
-                      "Could not identify the original AdMob method "
-                      "insertion statement."
-                  )
-              print("AdMob method insertion is already patched.")
-
-          path.write_text(source, encoding="utf-8")
-
-          # Validate that the modified Python script is syntactically valid.
-          compile(source, str(path), "exec")
-
-          print("MainActivity compatibility patch verified successfully.")
-          PY
-
-      # --------------------------------------------------
       # 6. Generate Android project and configure Firebase
-      # --------------------------------------------------
       - name: Generate Android project and configure Firebase
         working-directory: app
         shell: bash
@@ -196,9 +98,7 @@ jobs:
           set -euo pipefail
           bash scripts/circleci_prepare_android.sh
 
-      # --------------------------------------------------
-      # 7. Install Flutter dependencies and prepare plugins
-      # --------------------------------------------------
+      # 7. Install dependencies and prepare plugins
       - name: Install dependencies and prepare Android plugins
         working-directory: app
         shell: bash
@@ -220,7 +120,7 @@ jobs:
           if not package_config.is_file():
               raise SystemExit("Flutter package configuration not found.")
 
-          config = json.loads(package_config.read_text())
+          config = json.loads(package_config.read_text(encoding="utf-8"))
 
           package = next(
               (
@@ -259,7 +159,7 @@ jobs:
               )
 
           for gradle in gradle_files:
-              content = gradle.read_text()
+              content = gradle.read_text(encoding="utf-8")
 
               content = content.replace("jcenter()", "mavenCentral()")
               content = content.replace(
@@ -286,7 +186,7 @@ jobs:
                       f"video_thumbnail still uses compileSdk 33: {gradle}"
                   )
 
-              gradle.write_text(updated)
+              gradle.write_text(updated, encoding="utf-8")
               print(f"Updated Android compileSdk: {gradle}")
 
           PY
@@ -294,9 +194,7 @@ jobs:
           dart run flutter_launcher_icons
           dart run flutter_native_splash:create
 
-      # --------------------------------------------------
       # 8. Verify application assets
-      # --------------------------------------------------
       - name: Verify required application assets
         working-directory: app
         shell: bash
@@ -328,9 +226,7 @@ jobs:
           print("Required AI.fun assets verified.")
           PY
 
-      # --------------------------------------------------
       # 9. Dart static analysis
-      # --------------------------------------------------
       - name: Analyze critical application code
         working-directory: app
         shell: bash
@@ -343,14 +239,7 @@ jobs:
             lib/video_export_engine_io.dart \
             lib/feed_media_cache_io.dart
 
-      # --------------------------------------------------
       # 10. Prepare Android release signing
-      #
-      # IMPORTANT:
-      # Supply a persistent KEYSTORE_BASE64 and matching
-      # passwords as GitHub repository secrets.
-      # Otherwise a new signing key is generated.
-      # --------------------------------------------------
       - name: Prepare Android release signing
         working-directory: app
         shell: bash
@@ -418,9 +307,7 @@ jobs:
 
           echo "Android signing credentials prepared."
 
-      # --------------------------------------------------
       # 11. Configure generated Android Gradle signing
-      # --------------------------------------------------
       - name: Configure release signing
         working-directory: app
         shell: bash
@@ -428,9 +315,7 @@ jobs:
           set -euo pipefail
           python3 scripts/configure_android_signing.py
 
-      # --------------------------------------------------
       # 12. Install Android NDK
-      # --------------------------------------------------
       - name: Install Android NDK with retry
         shell: bash
         run: |
@@ -468,9 +353,7 @@ jobs:
 
           test -d "$SDK_ROOT/ndk/28.2.13676358"
 
-      # --------------------------------------------------
       # 13. Build release APK
-      # --------------------------------------------------
       - name: Build AI.fun release APK
         working-directory: app
         shell: bash
@@ -482,9 +365,7 @@ jobs:
             --target-platform android-arm,android-arm64 \
             --build-number="${GITHUB_RUN_NUMBER}"
 
-      # --------------------------------------------------
       # 14. Verify APK and packaged artwork
-      # --------------------------------------------------
       - name: Verify generated APK
         working-directory: app
         shell: bash
@@ -536,9 +417,7 @@ jobs:
           )
           PY
 
-      # --------------------------------------------------
       # 15. Upload APK artifact
-      # --------------------------------------------------
       - name: Upload AI.fun APK
         uses: actions/upload-artifact@v4
         with:
