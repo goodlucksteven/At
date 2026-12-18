@@ -68,15 +68,13 @@ jobs:
           cache: true
 
       # --------------------------------------------------
-      # 5. Correct the MainActivity compatibility bug
+      # 5. Fix MainActivity compatibility
       #
-      # The current Flutter template generates:
+      # Supports both:
       # class MainActivity : FlutterActivity()
-      #
-      # The existing AdMob script only accepts:
       # class MainActivity : FlutterActivity() {
       #
-      # This makes the existing script support both.
+      # Avoids brittle exact-string replacement.
       # --------------------------------------------------
       - name: Fix generated MainActivity compatibility
         working-directory: app
@@ -85,6 +83,7 @@ jobs:
           set -euo pipefail
 
           python3 - <<'PY'
+          import re
           from pathlib import Path
 
           path = Path("scripts/configure_admob.py")
@@ -94,67 +93,97 @@ jobs:
 
           source = path.read_text(encoding="utf-8")
 
-          old_match = '''        class_match = re.search(r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)\\\\s*\\\\{", activity_text)
-          if not class_match:
-              raise SystemExit("Unsupported MainActivity structure; refusing to overwrite it")'''
-
-          new_match = '''        class_match = re.search(
-              r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)[ \\\\t]*(\\\\{)?",
-              activity_text,
+          # Find the original class compatibility check without
+          # depending on the exact escaping of its regex string.
+          check_pattern = re.compile(
+              r"(?m)^(?P<indent>[ \t]*)"
+              r"class_match\s*=\s*re\.search\([^\n]*\)\s*\n"
+              r"(?P=indent)if not class_match:\s*\n"
+              r"(?P=indent)[ \t]+raise SystemExit\([^\n]*\)\s*"
           )
-          if not class_match:
-              raise SystemExit(
-                  "Unsupported MainActivity structure; expected "
-                  "MainActivity : FlutterActivity()"
-              )
 
-          has_class_body = bool(class_match.group(1))
-          if not has_class_body:
-              activity_text = (
-                  activity_text[:class_match.end()]
-                  + " {"
-                  + activity_text[class_match.end():]
-              )'''
+          replacement = '''\\g<indent>class_match = re.search(
+          \\g<indent>    r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)[ \\\\t]*(\\\\{)?",
+          \\g<indent>    activity_text,
+          \\g<indent>)
+          \\g<indent>if not class_match:
+          \\g<indent>    raise SystemExit(
+          \\g<indent>        "Unsupported MainActivity structure; expected "
+          \\g<indent>        "MainActivity : FlutterActivity()"
+          \\g<indent>    )
+          \\g<indent>
+          \\g<indent>has_class_body = bool(class_match.group(1))
+          \\g<indent>insertion_point = class_match.end()
+          \\g<indent>
+          \\g<indent>if not has_class_body:
+          \\g<indent>    activity_text = (
+          \\g<indent>        activity_text[:class_match.end()]
+          \\g<indent>        + " {"
+          \\g<indent>        + activity_text[class_match.end():]
+          \\g<indent>    )
+          \\g<indent>    insertion_point += 2
+          '''
 
-          if old_match not in source:
-              if "has_class_body = bool(class_match.group(1))" in source:
-                  print("MainActivity compatibility fix already present.")
-              else:
+          source, check_count = check_pattern.subn(
+              replacement,
+              source,
+              count=1,
+          )
+
+          if check_count == 0:
+              if (
+                  "has_class_body = bool(class_match.group(1))" not in source
+                  or "insertion_point = class_match.end()" not in source
+              ):
                   raise SystemExit(
-                      "Could not safely locate the original MainActivity "
-                      "compatibility check in configure_admob.py."
+                      "Could not identify the MainActivity compatibility "
+                      "check. The source script has a different structure."
                   )
+              print("MainActivity compatibility check is already patched.")
+
           else:
-              source = source.replace(old_match, new_match, 1)
+              print("MainActivity compatibility check patched.")
 
-              old_insert = '''        activity_text = activity_text[:class_match.end()] + methods + activity_text[class_match.end():]
-          activity.write_text(activity_text)'''
-
-              new_insert = '''        insertion_point = class_match.end()
-          if not has_class_body:
-              insertion_point = activity_text.index("{", class_match.start()) + 1
-
-          activity_text = (
-              activity_text[:insertion_point]
-              + methods
-              + activity_text[insertion_point:]
+          # Replace the original method insertion statement.
+          insertion_pattern = re.compile(
+              r"(?m)^(?P<indent>[ \t]*)"
+              r"activity_text\s*=\s*activity_text"
+              r"\[:class_match\.end\(\)\]\s*\+\s*methods\s*\+\s*"
+              r"activity_text\[class_match\.end\(\):\]\s*$"
           )
 
-          if not has_class_body:
-              activity_text = activity_text.rstrip() + "\\\\n}\\\\n"
+          insertion_replacement = '''\\g<indent>activity_text = (
+          \\g<indent>    activity_text[:insertion_point]
+          \\g<indent>    + methods
+          \\g<indent>    + activity_text[insertion_point:]
+          \\g<indent>)
+          \\g<indent>
+          \\g<indent>if not has_class_body:
+          \\g<indent>    activity_text = activity_text.rstrip() + "\\\\n}\\\\n"'''
 
-          activity.write_text(activity_text)'''
+          source, insertion_count = insertion_pattern.subn(
+              insertion_replacement,
+              source,
+              count=1,
+          )
 
-              if old_insert not in source:
+          if insertion_count == 0:
+              if (
+                  "activity_text[:insertion_point]" not in source
+                  or "if not has_class_body:" not in source
+              ):
                   raise SystemExit(
-                      "Could not safely locate the AdMob method insertion "
-                      "code in configure_admob.py."
+                      "Could not identify the original AdMob method "
+                      "insertion statement."
                   )
+              print("AdMob method insertion is already patched.")
 
-              source = source.replace(old_insert, new_insert, 1)
-              path.write_text(source, encoding="utf-8")
-              print("Patched configure_admob.py for both FlutterActivity formats.")
+          path.write_text(source, encoding="utf-8")
 
+          # Validate that the modified Python script is syntactically valid.
+          compile(source, str(path), "exec")
+
+          print("MainActivity compatibility patch verified successfully.")
           PY
 
       # --------------------------------------------------
@@ -162,12 +191,13 @@ jobs:
       # --------------------------------------------------
       - name: Generate Android project and configure Firebase
         working-directory: app
+        shell: bash
         run: |
           set -euo pipefail
           bash scripts/circleci_prepare_android.sh
 
       # --------------------------------------------------
-      # 7. Install Flutter dependencies
+      # 7. Install Flutter dependencies and prepare plugins
       # --------------------------------------------------
       - name: Install dependencies and prepare Android plugins
         working-directory: app
@@ -265,7 +295,7 @@ jobs:
           dart run flutter_native_splash:create
 
       # --------------------------------------------------
-      # 8. Check important application files
+      # 8. Verify application assets
       # --------------------------------------------------
       - name: Verify required application assets
         working-directory: app
@@ -291,8 +321,8 @@ jobs:
 
           if missing:
               raise SystemExit(
-                  "Required assets are missing:\\n"
-                  + "\\n".join(missing)
+                  "Required assets are missing:\n"
+                  + "\n".join(missing)
               )
 
           print("Required AI.fun assets verified.")
@@ -303,6 +333,7 @@ jobs:
       # --------------------------------------------------
       - name: Analyze critical application code
         working-directory: app
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -313,10 +344,12 @@ jobs:
             lib/feed_media_cache_io.dart
 
       # --------------------------------------------------
-      # 10. Prepare Android signing
+      # 10. Prepare Android release signing
       #
-      # Uses an existing KEYSTORE_BASE64 if supplied.
-      # Otherwise generates a new keystore automatically.
+      # IMPORTANT:
+      # Supply a persistent KEYSTORE_BASE64 and matching
+      # passwords as GitHub repository secrets.
+      # Otherwise a new signing key is generated.
       # --------------------------------------------------
       - name: Prepare Android release signing
         working-directory: app
@@ -390,6 +423,7 @@ jobs:
       # --------------------------------------------------
       - name: Configure release signing
         working-directory: app
+        shell: bash
         run: |
           set -euo pipefail
           python3 scripts/configure_android_signing.py
@@ -435,20 +469,21 @@ jobs:
           test -d "$SDK_ROOT/ndk/28.2.13676358"
 
       # --------------------------------------------------
-      # 13. Build the release APK
+      # 13. Build release APK
       # --------------------------------------------------
       - name: Build AI.fun release APK
         working-directory: app
+        shell: bash
         run: |
           set -euo pipefail
 
           flutter build apk \
             --release \
             --target-platform android-arm,android-arm64 \
-            --build-number=1
+            --build-number="${GITHUB_RUN_NUMBER}"
 
       # --------------------------------------------------
-      # 14. Verify APK and important packaged artwork
+      # 14. Verify APK and packaged artwork
       # --------------------------------------------------
       - name: Verify generated APK
         working-directory: app
@@ -482,8 +517,8 @@ jobs:
 
               if missing:
                   raise SystemExit(
-                      "APK is missing required packaged files:\\n"
-                      + "\\n".join(missing)
+                      "APK is missing required packaged files:\n"
+                      + "\n".join(missing)
                   )
 
               emblem = archive.read(
@@ -502,7 +537,7 @@ jobs:
           PY
 
       # --------------------------------------------------
-      # 15. Upload APK
+      # 15. Upload APK artifact
       # --------------------------------------------------
       - name: Upload AI.fun APK
         uses: actions/upload-artifact@v4
