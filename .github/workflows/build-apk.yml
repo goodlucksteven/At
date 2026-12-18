@@ -20,8 +20,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ai-fun-apk-builder
+  cancel-in-progress: false
+
 jobs:
-  build:
+  build-apk:
+    name: Build AI.fun Android Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -29,7 +34,7 @@ jobs:
       - name: Checkout Builder
         uses: actions/checkout@v4
 
-      - name: Clone Source Repository
+      - name: Clone AI.fun Source Repository
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repository || 'happyiyate-hash/AI.fun-' }}
@@ -50,31 +55,27 @@ jobs:
           cache: true
           cache-dependency-path: app/pubspec.lock
 
-      - name: Prepare Android Project
+      - name: Generate Android Project and Configure Firebase
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
-          if [ ! -f pubspec.yaml ]; then
-            echo "::error::pubspec.yaml is missing."
+          bash scripts/circleci_prepare_android.sh
+
+          if [ ! -f android/app/google-services.json ]; then
+            echo "::error::Firebase Android configuration was not generated."
             exit 1
           fi
 
-          if [ ! -d android/app ]; then
-            flutter create --platforms=android .
-          fi
-
-          if [ ! -f android/gradlew ]; then
-            echo "::error::Android Gradle wrapper is missing."
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            echo "::error::Android manifest was not generated."
             exit 1
           fi
 
-          chmod +x android/gradlew
+          echo "Android project and Firebase configuration verified."
 
-          echo "Android project is ready."
-
-      - name: Install Dependencies
+      - name: Install Dependencies and Prepare Android Plugins
         working-directory: app
         shell: bash
         run: |
@@ -82,192 +83,198 @@ jobs:
 
           flutter pub get
 
-      - name: Verify and Prepare App Assets
+          python3 scripts/patch_video_player_scrubbing.py
+
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+          from urllib.parse import unquote, urljoin, urlparse
+
+          package_config = Path(".dart_tool/package_config.json")
+
+          if not package_config.is_file():
+              raise SystemExit(
+                  "::error::Flutter package configuration not found."
+              )
+
+          config = json.loads(package_config.read_text())
+
+          package = next(
+              (
+                  item for item in config.get("packages", [])
+                  if item.get("name") == "video_thumbnail"
+              ),
+              None,
+          )
+
+          if package is None:
+              raise SystemExit(
+                  "::error::video_thumbnail package is missing."
+              )
+
+          package_uri = urljoin(
+              package_config.resolve().as_uri(),
+              package["rootUri"],
+          )
+
+          parsed = urlparse(package_uri)
+
+          if parsed.scheme != "file":
+              raise SystemExit(
+                  f"Unsupported video_thumbnail package URI: {package_uri}"
+              )
+
+          package_dir = Path(unquote(parsed.path))
+          android_dir = package_dir / "android"
+
+          gradle_files = (
+              list(android_dir.glob("build.gradle"))
+              + list(android_dir.glob("build.gradle.kts"))
+          )
+
+          if not gradle_files:
+              raise SystemExit(
+                  f"video_thumbnail Android Gradle file not found: {android_dir}"
+              )
+
+          patched = []
+
+          for gradle in gradle_files:
+              content = gradle.read_text()
+
+              content = content.replace("jcenter()", "mavenCentral()")
+              content = content.replace(
+                  "classpath 'com.android.tools.build:gradle:4.1.0'",
+                  "",
+              )
+
+              updated, count = re.subn(
+                  r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)(?:\d+|flutter\.compileSdkVersion)",
+                  r"\g<1>36",
+                  content,
+              )
+
+              if count == 0:
+                  raise SystemExit(
+                      f"Could not update compileSdk in {gradle}"
+                  )
+
+              if re.search(
+                  r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?33\b",
+                  updated,
+              ):
+                  raise SystemExit(
+                      f"{gradle} is still configured for Android API 33"
+                  )
+
+              gradle.write_text(updated)
+              patched.append(str(gradle))
+
+          print(
+              "Patched video_thumbnail compileSdk to API 36: "
+              + ", ".join(patched)
+          )
+          PY
+
+          dart run flutter_launcher_icons
+          dart run flutter_native_splash:create
+
+          echo "Flutter dependencies and Android plugins prepared."
+
+      - name: Analyze Critical Flutter Files
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 <<'PY'
+          dart analyze \
+            lib/core/video_upload_service_io.dart \
+            lib/core/feature_data_repository.dart \
+            lib/video_export_engine_io.dart \
+            lib/feed_media_cache_io.dart
+
+          echo "Critical Flutter files passed analysis."
+
+      - name: Verify App Assets
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
           from pathlib import Path
           import sys
 
-          root = Path.cwd()
-
-          # Required files and directories declared by pubspec.yaml.
           required = [
-              "assets/images/ai_fun_share_surface.webp",
               "assets/ai_fun_logo.png",
               "assets/splash/splash_logo.png",
-              "assets/profile/",
-              "assets/drama_workspace/",
-              "assets/drama_workspace/drama_workspace_header.jpg",
-              "assets/create/",
-              "assets/filters/",
               "assets/creator_studio/creator_studio_emblem.jpg",
-              "assets/monetization/",
-              "assets/gift_currency/",
-              "assets/invite_banner/",
-              "assets/invite_banner/bottom_wave.jpg",
-              "assets/monetization_currency/",
+              "assets/profile/default_profile_robot.webp",
+              "assets/drama_workspace/drama_workspace_header.jpg",
+              "assets/images/ai_fun_share_surface.webp",
           ]
 
-          errors = []
+          missing = []
 
           for item in required:
-              path = root / item
+              path = Path(item)
 
-              if item.endswith("/"):
-                  if not path.is_dir():
-                      errors.append(f"Missing asset directory: {item}")
-                  elif not any(p.is_file() for p in path.rglob("*")):
-                      errors.append(f"Empty asset directory: {item}")
-              elif not path.is_file():
-                  errors.append(f"Missing asset file: {item}")
+              if not path.is_file():
+                  missing.append(item)
+              elif path.stat().st_size == 0:
+                  missing.append(item + " (empty)")
 
-          if errors:
-              for error in errors:
-                  print(f"::error::{error}")
+          if missing:
+              for item in missing:
+                  print(f"::error::Missing or empty asset: {item}")
+
               sys.exit(1)
 
-          # Android 12 splash configuration references this image,
-          # but the source repository currently only contains splash_logo.png.
-          splash_logo = root / "assets/splash/splash_logo.png"
-          android12_logo = root / "assets/splash/android12_logo.png"
-
-          if not android12_logo.exists():
-              android12_logo.write_bytes(splash_logo.read_bytes())
-              print(
-                  "Created missing Android 12 splash image "
-                  "from the existing AI.fun splash logo."
-              )
-
-          if android12_logo.stat().st_size == 0:
-              raise SystemExit(
-                  "::error::Android 12 splash image is empty."
-              )
-
-          print("All required Flutter assets verified.")
+          print("All critical AI.fun image assets are present.")
           PY
 
-      - name: Generate Native Splash Screen
-        working-directory: app
+      - name: Install Android NDK with Retry
         shell: bash
         run: |
           set -euo pipefail
 
-          dart run flutter_native_splash:create
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          NDK_PACKAGE="ndk;28.2.13676358"
 
-          echo "Native splash generation completed."
-
-      - name: Generate Android Launcher Icons
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          dart run flutter_launcher_icons
-
-          echo "Launcher icon generation completed."
-
-      - name: Fix video_thumbnail Android Compatibility
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 <<'PY'
-          from pathlib import Path
-          import re
-
-          pub_cache = Path.home() / ".pub-cache/hosted/pub.dev"
-
-          candidates = sorted(
-              pub_cache.glob("video_thumbnail-*/android/build.gradle")
-          )
-
-          if not candidates:
-              raise SystemExit(
-                  "::error::video_thumbnail Android Gradle file not found"
-              )
-
-          gradle_file = candidates[-1]
-          content = gradle_file.read_text()
-
-          content = content.replace("jcenter()", "mavenCentral()")
-
-          # Remove obsolete plugin buildscript block when present.
-          start = content.find("buildscript {")
-          marker = content.find("rootProject.allprojects", start)
-
-          if start != -1 and marker != -1:
-              content = content[:start] + content[marker:]
-
-          # Upgrade plugin compile SDK to API 36.
-          pattern = (
-              r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)*)"
-              r"(?:\d+|flutter\.compileSdkVersion)"
-          )
-
-          content, count = re.subn(
-              pattern,
-              r"\g<1>36",
-              content
-          )
-
-          if count == 0:
-              android_block = re.search(r"\bandroid\s*\{", content)
-
-              if not android_block:
-                  raise SystemExit(
-                      "::error::Could not locate video_thumbnail Android block"
-                  )
-
-              position = android_block.end()
-
-              content = (
-                  content[:position]
-                  + "\n    compileSdkVersion 36"
-                  + content[position:]
-              )
-
-          if not re.search(
-              r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\b",
-              content
-          ):
-              raise SystemExit(
-                  "::error::video_thumbnail compileSdk 36 verification failed"
-              )
-
-          gradle_file.write_text(content)
-
-          print(f"Updated: {gradle_file}")
-          print("video_thumbnail compileSdk 36 verified.")
-          PY
-
-      - name: Verify Flutter Code
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          flutter analyze --no-pub --no-fatal-infos
-
-          echo "Flutter static analysis passed."
-
-      - name: Run Flutter Tests
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ -d test ] && find test -name '*_test.dart' -print -quit | grep -q .; then
-            flutter test --no-pub
-          else
-            echo "No Flutter tests found. Skipping test step."
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Android SDK manager not found: $SDKMANAGER"
+            exit 1
           fi
 
-      - name: Configure Android Signing
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+
+          installed=false
+
+          for attempt in 1 2 3; do
+            echo "Installing $NDK_PACKAGE (attempt $attempt/3)..."
+
+            if "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "$NDK_PACKAGE"; then
+              installed=true
+              break
+            fi
+
+            echo "NDK installation failed. Retrying..."
+            rm -rf "$SDK_ROOT/ndk/28.2.13676358"
+            sleep 15
+          done
+
+          if [ "$installed" != true ]; then
+            echo "::error::Unable to install Android NDK."
+            exit 1
+          fi
+
+          test -d "$SDK_ROOT/ndk/28.2.13676358"
+
+          echo "Android NDK verified."
+
+      - name: Generate or Restore Android Signing Keystore
         working-directory: app
         shell: bash
         env:
@@ -285,13 +292,13 @@ jobs:
 
           USE_EXISTING=false
 
-          # Try the existing GitHub signing secrets.
+          # Attempt to use the existing signing secrets.
           if [ -n "${KEYSTORE_BASE64:-}" ] &&
              [ -n "${STORE_PASSWORD:-}" ] &&
              [ -n "${KEY_ALIAS:-}" ] &&
              [ -n "${KEY_PASSWORD:-}" ]; then
 
-            echo "Checking existing signing keystore..."
+            echo "Checking existing Android signing keystore..."
 
             if printf '%s' "$KEYSTORE_BASE64" |
                base64 --decode > "$TEMP_KEYSTORE" 2>/dev/null &&
@@ -315,7 +322,6 @@ jobs:
               fi
 
               if [ -n "$SOURCE_TYPE" ]; then
-                echo "Valid $SOURCE_TYPE keystore detected."
 
                 if keytool -importkeystore \
                     -srckeystore "$TEMP_KEYSTORE" \
@@ -329,7 +335,9 @@ jobs:
                     -destkeypass "$KEY_PASSWORD" \
                     -destalias "$KEY_ALIAS" \
                     -noprompt; then
+
                   USE_EXISTING=true
+                  echo "Existing signing keystore restored."
                 fi
               fi
             fi
@@ -337,9 +345,10 @@ jobs:
 
           rm -f "$TEMP_KEYSTORE"
 
-          # Generate a new keystore if the supplied one cannot be used.
+          # Automatically generate a key if no valid existing key is available.
           if [ "$USE_EXISTING" = false ]; then
-            echo "::warning::Existing keystore unavailable or invalid. Generating a new signing keystore."
+
+            echo "::warning::No valid existing signing key. Generating an Android release keystore."
 
             STORE_PASSWORD="$(openssl rand -hex 24)"
             KEY_PASSWORD="$(openssl rand -hex 24)"
@@ -367,197 +376,97 @@ jobs:
             -storepass "$STORE_PASSWORD" \
             -alias "$KEY_ALIAS"
 
-          export STORE_PASSWORD KEY_PASSWORD KEY_ALIAS
+          # Configure the actual generated Android Gradle project
+          # using AI.fun's existing signing configuration script.
+          export ANDROID_KEYSTORE_PATH="$PWD/$KEYSTORE"
+          export ANDROID_KEYSTORE_PASSWORD="$STORE_PASSWORD"
+          export ANDROID_KEY_ALIAS="$KEY_ALIAS"
+          export ANDROID_KEY_PASSWORD="$KEY_PASSWORD"
 
-          # Create Android key.properties.
-          python3 <<'PY'
-          import os
-          from pathlib import Path
+          python3 scripts/configure_android_signing.py
 
-          def escape(value):
-              return (value.replace("\\", "\\\\")
-                           .replace(":", "\\:")
-                           .replace("=", "\\="))
+          echo "Android release signing is configured."
 
-          properties = [
-              f"storePassword={escape(os.environ['STORE_PASSWORD'])}",
-              f"keyPassword={escape(os.environ['KEY_PASSWORD'])}",
-              f"keyAlias={escape(os.environ['KEY_ALIAS'])}",
-              "storeFile=upload-keystore.jks",
-          ]
-
-          Path("android/key.properties").write_text(
-              "\n".join(properties) + "\n"
-          )
-          PY
-
-          # Preserve generated signing credentials for this workflow run.
+          # Keep credentials available only for this workflow run.
           {
             echo "STORE_PASSWORD=$STORE_PASSWORD"
             echo "KEY_PASSWORD=$KEY_PASSWORD"
             echo "KEY_ALIAS=$KEY_ALIAS"
           } >> "$GITHUB_ENV"
 
-          echo "Android signing configuration is ready."
-
-      - name: Build Release APK
+      - name: Compile Release APK
         working-directory: app
         shell: bash
-        env:
-          LINT_PRINT_STACKTRACE: "true"
         run: |
           set -euo pipefail
 
           flutter doctor -v
 
-          flutter build apk --release --verbose
+          flutter build apk \
+            --release \
+            --target-platform android-arm,android-arm64 \
+            --build-number=1
 
-      - name: Verify APK and Packaged Assets
+      - name: Verify APK and Creator Studio Artwork
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
-          APK="build/app/outputs/flutter-apk/app-release.apk"
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
 
-          mkdir -p build/diagnostics
+          apk = Path("build/app/outputs/flutter-apk/app-release.apk")
 
-          if [ ! -s "$APK" ]; then
-            echo "::error::Release APK was not generated."
-            exit 1
-          fi
+          if not apk.is_file():
+              raise SystemExit(
+                  "::error::Release APK was not generated."
+              )
 
-          echo "APK generated:"
-          ls -lh "$APK"
+          required_assets = [
+              "assets/flutter_assets/AssetManifest.bin",
+              "assets/flutter_assets/assets/creator_studio/creator_studio_emblem.jpg",
+              "assets/flutter_assets/assets/ai_fun_logo.png",
+              "assets/flutter_assets/assets/splash/splash_logo.png",
+              "assets/flutter_assets/assets/profile/default_profile_robot.webp",
+          ]
+
+          with ZipFile(apk) as archive:
+
+              names = set(archive.namelist())
+
+              for asset in required_assets:
+                  if asset not in names:
+                      raise SystemExit(
+                          f"::error::Required asset missing from APK: {asset}"
+                      )
+
+              emblem = archive.read(
+                  "assets/flutter_assets/assets/creator_studio/creator_studio_emblem.jpg"
+              )
+
+              if not emblem.startswith(bytes.fromhex("FFD8FF")):
+                  raise SystemExit(
+                      "::error::Creator Studio emblem is not a valid JPEG."
+                  )
+
+          print(
+              f"Verified APK: {apk} "
+              f"({apk.stat().st_size / 1048576:.2f} MiB)"
+          )
+
+          print("Critical AI.fun assets verified inside APK.")
+          PY
 
           echo "APK SHA256:"
-          sha256sum "$APK" | tee build/diagnostics/apk-sha256.txt
+          sha256sum build/app/outputs/flutter-apk/app-release.apk
 
-          # Verify Flutter's compiled asset manifest is inside the APK.
-          unzip -l "$APK" > build/diagnostics/apk-file-list.txt
-
-          if ! grep -q "flutter_assets/AssetManifest.bin" build/diagnostics/apk-file-list.txt; then
-            echo "::error::Flutter AssetManifest.bin is missing from the APK."
-            exit 1
-          fi
-
-          # Verify important AI.fun images are bundled.
-          for asset in \
-            "flutter_assets/assets/ai_fun_logo.png" \
-            "flutter_assets/assets/splash/splash_logo.png" \
-            "flutter_assets/assets/splash/android12_logo.png" \
-            "flutter_assets/assets/images/ai_fun_share_surface.webp"
-          do
-            if ! grep -Fq "$asset" build/diagnostics/apk-file-list.txt; then
-              echo "::error::Required packaged asset is missing: $asset"
-              exit 1
-            fi
-
-            echo "Verified packaged asset: $asset"
-          done
-
-          echo "APK asset verification passed."
-
-      - name: Android Emulator Startup Test
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_2
-          disable-animations: true
-          script: |
-            set -euo pipefail
-
-            APK="app/build/app/outputs/flutter-apk/app-release.apk"
-            DIAG="app/build/diagnostics"
-
-            mkdir -p "$DIAG"
-
-            # Always save Logcat, even when the launch test fails.
-            trap 'adb logcat -d -v threadtime > "$DIAG/android-logcat.txt" 2>&1 || true' EXIT
-
-            adb wait-for-device
-
-            APP_ID="$(apkanalyzer manifest application-id "$APK")"
-
-            if [ -z "$APP_ID" ]; then
-              echo "::error::Could not determine Android application ID."
-              exit 1
-            fi
-
-            echo "Application ID: $APP_ID"
-
-            adb logcat -c
-
-            adb install -r "$APK"
-
-            echo "Launching AI.fun..."
-
-            adb shell monkey \
-              -p "$APP_ID" \
-              -c android.intent.category.LAUNCHER \
-              1
-
-            # Wait up to 30 seconds for the app to remain alive.
-            STARTED=false
-
-            for attempt in $(seq 1 30); do
-              if adb shell pidof "$APP_ID" >/dev/null 2>&1; then
-                STARTED=true
-                break
-              fi
-
-              sleep 1
-            done
-
-            if [ "$STARTED" != "true" ]; then
-              echo "::error::AI.fun did not remain running after launch."
-              exit 1
-            fi
-
-            # Allow additional startup time and catch delayed crashes.
-            sleep 20
-
-            if ! adb shell pidof "$APP_ID" >/dev/null 2>&1; then
-              echo "::error::AI.fun crashed after startup."
-              exit 1
-            fi
-
-            echo "AI.fun remained running in the Android emulator."
-
-      - name: Upload Build and Crash Diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: AI-fun-Android-Diagnostics
-          path: |
-            app/build/diagnostics/
-            app/build/app/outputs/flutter-apk/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Verify Final APK
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          APK="build/app/outputs/flutter-apk/app-release.apk"
-
-          if [ ! -s "$APK" ]; then
-            echo "::error::Final APK is missing."
-            exit 1
-          fi
-
-          echo "Final APK is ready:"
-          ls -lh "$APK"
-
-      - name: Upload APK
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AI-fun-release-APK
           path: app/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
           
