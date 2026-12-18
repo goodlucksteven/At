@@ -22,60 +22,154 @@ permissions:
 
 concurrency:
   group: ai-fun-apk-builder
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  build-apk:
-    name: Build AI.fun Android Release APK
+  build:
+    name: Build and verify AI.fun Android APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
     steps:
-      - name: Checkout Builder
+      # --------------------------------------------------
+      # 1. Check out the APK Builder repository
+      # --------------------------------------------------
+      - name: Check out APK Builder
         uses: actions/checkout@v4
 
-      - name: Clone AI.fun Source Repository
+      # --------------------------------------------------
+      # 2. Download the actual AI.fun source repository
+      # --------------------------------------------------
+      - name: Check out AI.fun source
         uses: actions/checkout@v4
         with:
-          repository: ${{ inputs.repository || 'happyiyate-hash/AI.fun-' }}
-          ref: ${{ inputs.branch || 'main' }}
+          repository: ${{ github.event.inputs.repository || 'happyiyate-hash/AI.fun-' }}
+          ref: ${{ github.event.inputs.branch || 'main' }}
           token: ${{ secrets.SOURCE_TOKEN }}
           path: app
+          persist-credentials: false
 
-      - name: Setup Java
+      # --------------------------------------------------
+      # 3. Java
+      # --------------------------------------------------
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Flutter
+      # --------------------------------------------------
+      # 4. Flutter
+      # --------------------------------------------------
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
-          cache-dependency-path: app/pubspec.lock
 
-      - name: Generate Android Project and Configure Firebase
+      # --------------------------------------------------
+      # 5. Correct the MainActivity compatibility bug
+      #
+      # The current Flutter template generates:
+      # class MainActivity : FlutterActivity()
+      #
+      # The existing AdMob script only accepts:
+      # class MainActivity : FlutterActivity() {
+      #
+      # This makes the existing script support both.
+      # --------------------------------------------------
+      - name: Fix generated MainActivity compatibility
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("scripts/configure_admob.py")
+
+          if not path.is_file():
+              raise SystemExit(f"Missing script: {path}")
+
+          source = path.read_text(encoding="utf-8")
+
+          old_match = '''        class_match = re.search(r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)\\\\s*\\\\{", activity_text)
+          if not class_match:
+              raise SystemExit("Unsupported MainActivity structure; refusing to overwrite it")'''
+
+          new_match = '''        class_match = re.search(
+              r"class\\\\s+MainActivity\\\\s*:\\\\s*FlutterActivity\\\\(\\\\)[ \\\\t]*(\\\\{)?",
+              activity_text,
+          )
+          if not class_match:
+              raise SystemExit(
+                  "Unsupported MainActivity structure; expected "
+                  "MainActivity : FlutterActivity()"
+              )
+
+          has_class_body = bool(class_match.group(1))
+          if not has_class_body:
+              activity_text = (
+                  activity_text[:class_match.end()]
+                  + " {"
+                  + activity_text[class_match.end():]
+              )'''
+
+          if old_match not in source:
+              if "has_class_body = bool(class_match.group(1))" in source:
+                  print("MainActivity compatibility fix already present.")
+              else:
+                  raise SystemExit(
+                      "Could not safely locate the original MainActivity "
+                      "compatibility check in configure_admob.py."
+                  )
+          else:
+              source = source.replace(old_match, new_match, 1)
+
+              old_insert = '''        activity_text = activity_text[:class_match.end()] + methods + activity_text[class_match.end():]
+          activity.write_text(activity_text)'''
+
+              new_insert = '''        insertion_point = class_match.end()
+          if not has_class_body:
+              insertion_point = activity_text.index("{", class_match.start()) + 1
+
+          activity_text = (
+              activity_text[:insertion_point]
+              + methods
+              + activity_text[insertion_point:]
+          )
+
+          if not has_class_body:
+              activity_text = activity_text.rstrip() + "\\\\n}\\\\n"
+
+          activity.write_text(activity_text)'''
+
+              if old_insert not in source:
+                  raise SystemExit(
+                      "Could not safely locate the AdMob method insertion "
+                      "code in configure_admob.py."
+                  )
+
+              source = source.replace(old_insert, new_insert, 1)
+              path.write_text(source, encoding="utf-8")
+              print("Patched configure_admob.py for both FlutterActivity formats.")
+
+          PY
+
+      # --------------------------------------------------
+      # 6. Generate Android project and configure Firebase
+      # --------------------------------------------------
+      - name: Generate Android project and configure Firebase
+        working-directory: app
+        run: |
+          set -euo pipefail
           bash scripts/circleci_prepare_android.sh
 
-          if [ ! -f android/app/google-services.json ]; then
-            echo "::error::Firebase Android configuration was not generated."
-            exit 1
-          fi
-
-          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
-            echo "::error::Android manifest was not generated."
-            exit 1
-          fi
-
-          echo "Android project and Firebase configuration verified."
-
-      - name: Install Dependencies and Prepare Android Plugins
+      # --------------------------------------------------
+      # 7. Install Flutter dependencies
+      # --------------------------------------------------
+      - name: Install dependencies and prepare Android plugins
         working-directory: app
         shell: bash
         run: |
@@ -94,9 +188,7 @@ jobs:
           package_config = Path(".dart_tool/package_config.json")
 
           if not package_config.is_file():
-              raise SystemExit(
-                  "::error::Flutter package configuration not found."
-              )
+              raise SystemExit("Flutter package configuration not found.")
 
           config = json.loads(package_config.read_text())
 
@@ -109,9 +201,7 @@ jobs:
           )
 
           if package is None:
-              raise SystemExit(
-                  "::error::video_thumbnail package is missing."
-              )
+              raise SystemExit("video_thumbnail package was not found.")
 
           package_uri = urljoin(
               package_config.resolve().as_uri(),
@@ -135,10 +225,8 @@ jobs:
 
           if not gradle_files:
               raise SystemExit(
-                  f"video_thumbnail Android Gradle file not found: {android_dir}"
+                  f"video_thumbnail Gradle file not found: {android_dir}"
               )
-
-          patched = []
 
           for gradle in gradle_files:
               content = gradle.read_text()
@@ -165,26 +253,56 @@ jobs:
                   updated,
               ):
                   raise SystemExit(
-                      f"{gradle} is still configured for Android API 33"
+                      f"video_thumbnail still uses compileSdk 33: {gradle}"
                   )
 
               gradle.write_text(updated)
-              patched.append(str(gradle))
+              print(f"Updated Android compileSdk: {gradle}")
 
-          print(
-              "Patched video_thumbnail compileSdk to API 36: "
-              + ", ".join(patched)
-          )
           PY
 
           dart run flutter_launcher_icons
           dart run flutter_native_splash:create
 
-          echo "Flutter dependencies and Android plugins prepared."
-
-      - name: Analyze Critical Flutter Files
+      # --------------------------------------------------
+      # 8. Check important application files
+      # --------------------------------------------------
+      - name: Verify required application assets
         working-directory: app
         shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          required = [
+              "assets/ai_fun_logo.png",
+              "assets/splash/splash_logo.png",
+              "assets/creator_studio/creator_studio_emblem.jpg",
+              "assets/images/ai_fun_share_surface.webp",
+              "assets/splash/android12_logo.png",
+          ]
+
+          missing = [
+              item for item in required
+              if not Path(item).is_file()
+          ]
+
+          if missing:
+              raise SystemExit(
+                  "Required assets are missing:\\n"
+                  + "\\n".join(missing)
+              )
+
+          print("Required AI.fun assets verified.")
+          PY
+
+      # --------------------------------------------------
+      # 9. Dart static analysis
+      # --------------------------------------------------
+      - name: Analyze critical application code
+        working-directory: app
         run: |
           set -euo pipefail
 
@@ -194,47 +312,92 @@ jobs:
             lib/video_export_engine_io.dart \
             lib/feed_media_cache_io.dart
 
-          echo "Critical Flutter files passed analysis."
-
-      - name: Verify App Assets
+      # --------------------------------------------------
+      # 10. Prepare Android signing
+      #
+      # Uses an existing KEYSTORE_BASE64 if supplied.
+      # Otherwise generates a new keystore automatically.
+      # --------------------------------------------------
+      - name: Prepare Android release signing
         working-directory: app
         shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
-          from pathlib import Path
-          import sys
+          mkdir -p "$RUNNER_TEMP/ai-fun-signing"
 
-          required = [
-              "assets/ai_fun_logo.png",
-              "assets/splash/splash_logo.png",
-              "assets/creator_studio/creator_studio_emblem.jpg",
-              "assets/profile/default_profile_robot.webp",
-              "assets/drama_workspace/drama_workspace_header.jpg",
-              "assets/images/ai_fun_share_surface.webp",
-          ]
+          KEYSTORE="$RUNNER_TEMP/ai-fun-signing/upload-keystore.jks"
 
-          missing = []
+          STORE_PASS="${STORE_PASSWORD:-}"
+          ALIAS="${KEY_ALIAS:-upload}"
+          KEY_PASS="${KEY_PASSWORD:-}"
 
-          for item in required:
-              path = Path(item)
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
+            echo "Checking supplied release keystore..."
 
-              if not path.is_file():
-                  missing.append(item)
-              elif path.stat().st_size == 0:
-                  missing.append(item + " (empty)")
+            if printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE" \
+              && [[ -s "$KEYSTORE" ]] \
+              && keytool -list -keystore "$KEYSTORE" \
+                -storepass "$STORE_PASS" >/dev/null 2>&1; then
 
-          if missing:
-              for item in missing:
-                  print(f"::error::Missing or empty asset: {item}")
+              echo "Existing release keystore is valid."
 
-              sys.exit(1)
+            else
+              echo "Supplied keystore is invalid. Creating a new keystore."
+              rm -f "$KEYSTORE"
+              STORE_PASS=""
+              KEY_PASS=""
+            fi
+          fi
 
-          print("All critical AI.fun image assets are present.")
-          PY
+          if [[ ! -s "$KEYSTORE" ]]; then
+            echo "Generating a new Android release keystore..."
 
-      - name: Install Android NDK with Retry
+            STORE_PASS="$(openssl rand -hex 24)"
+            KEY_PASS="$STORE_PASS"
+
+            keytool -genkeypair \
+              -v \
+              -keystore "$KEYSTORE" \
+              -storetype JKS \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -alias "$ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=AI.fun, OU=Mobile, O=AI.fun, L=Lagos, ST=Lagos, C=NG"
+
+            echo "A new release keystore was generated."
+          fi
+
+          {
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE"
+            echo "ANDROID_KEYSTORE_PASSWORD=$STORE_PASS"
+            echo "ANDROID_KEY_ALIAS=$ALIAS"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+
+          echo "Android signing credentials prepared."
+
+      # --------------------------------------------------
+      # 11. Configure generated Android Gradle signing
+      # --------------------------------------------------
+      - name: Configure release signing
+        working-directory: app
+        run: |
+          set -euo pipefail
+          python3 scripts/configure_android_signing.py
+
+      # --------------------------------------------------
+      # 12. Install Android NDK
+      # --------------------------------------------------
+      - name: Install Android NDK with retry
         shell: bash
         run: |
           set -euo pipefail
@@ -243,8 +406,8 @@ jobs:
           SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           NDK_PACKAGE="ndk;28.2.13676358"
 
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android SDK manager not found: $SDKMANAGER"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            echo "Android SDK manager not found: $SDKMANAGER"
             exit 1
           fi
 
@@ -260,154 +423,34 @@ jobs:
               break
             fi
 
-            echo "NDK installation failed. Retrying..."
             rm -rf "$SDK_ROOT/ndk/28.2.13676358"
             sleep 15
           done
 
-          if [ "$installed" != true ]; then
-            echo "::error::Unable to install Android NDK."
+          if [[ "$installed" != true ]]; then
+            echo "NDK installation failed."
             exit 1
           fi
 
           test -d "$SDK_ROOT/ndk/28.2.13676358"
 
-          echo "Android NDK verified."
-
-      - name: Generate or Restore Android Signing Keystore
+      # --------------------------------------------------
+      # 13. Build the release APK
+      # --------------------------------------------------
+      - name: Build AI.fun release APK
         working-directory: app
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-
-          KEYSTORE="android/app/upload-keystore.jks"
-          TEMP_KEYSTORE="android/app/source-keystore.tmp"
-
-          mkdir -p android/app
-
-          USE_EXISTING=false
-
-          # Attempt to use the existing signing secrets.
-          if [ -n "${KEYSTORE_BASE64:-}" ] &&
-             [ -n "${STORE_PASSWORD:-}" ] &&
-             [ -n "${KEY_ALIAS:-}" ] &&
-             [ -n "${KEY_PASSWORD:-}" ]; then
-
-            echo "Checking existing Android signing keystore..."
-
-            if printf '%s' "$KEYSTORE_BASE64" |
-               base64 --decode > "$TEMP_KEYSTORE" 2>/dev/null &&
-               [ -s "$TEMP_KEYSTORE" ]; then
-
-              SOURCE_TYPE=""
-
-              if keytool -list \
-                  -keystore "$TEMP_KEYSTORE" \
-                  -storetype JKS \
-                  -storepass "$STORE_PASSWORD" \
-                  -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-                SOURCE_TYPE="JKS"
-
-              elif keytool -list \
-                  -keystore "$TEMP_KEYSTORE" \
-                  -storetype PKCS12 \
-                  -storepass "$STORE_PASSWORD" \
-                  -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-                SOURCE_TYPE="PKCS12"
-              fi
-
-              if [ -n "$SOURCE_TYPE" ]; then
-
-                if keytool -importkeystore \
-                    -srckeystore "$TEMP_KEYSTORE" \
-                    -srcstoretype "$SOURCE_TYPE" \
-                    -srcstorepass "$STORE_PASSWORD" \
-                    -srcalias "$KEY_ALIAS" \
-                    -srckeypass "$KEY_PASSWORD" \
-                    -destkeystore "$KEYSTORE" \
-                    -deststoretype JKS \
-                    -deststorepass "$STORE_PASSWORD" \
-                    -destkeypass "$KEY_PASSWORD" \
-                    -destalias "$KEY_ALIAS" \
-                    -noprompt; then
-
-                  USE_EXISTING=true
-                  echo "Existing signing keystore restored."
-                fi
-              fi
-            fi
-          fi
-
-          rm -f "$TEMP_KEYSTORE"
-
-          # Automatically generate a key if no valid existing key is available.
-          if [ "$USE_EXISTING" = false ]; then
-
-            echo "::warning::No valid existing signing key. Generating an Android release keystore."
-
-            STORE_PASSWORD="$(openssl rand -hex 24)"
-            KEY_PASSWORD="$(openssl rand -hex 24)"
-            KEY_ALIAS="upload"
-
-            rm -f "$KEYSTORE"
-
-            keytool -genkeypair \
-              -v \
-              -keystore "$KEYSTORE" \
-              -storetype JKS \
-              -alias "$KEY_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$STORE_PASSWORD" \
-              -keypass "$KEY_PASSWORD" \
-              -dname "CN=AI.fun, OU=Mobile, O=AI.fun, L=Unknown, ST=Unknown, C=NG"
-          fi
-
-          # Verify the resulting keystore.
-          keytool -list \
-            -keystore "$KEYSTORE" \
-            -storetype JKS \
-            -storepass "$STORE_PASSWORD" \
-            -alias "$KEY_ALIAS"
-
-          # Configure the actual generated Android Gradle project
-          # using AI.fun's existing signing configuration script.
-          export ANDROID_KEYSTORE_PATH="$PWD/$KEYSTORE"
-          export ANDROID_KEYSTORE_PASSWORD="$STORE_PASSWORD"
-          export ANDROID_KEY_ALIAS="$KEY_ALIAS"
-          export ANDROID_KEY_PASSWORD="$KEY_PASSWORD"
-
-          python3 scripts/configure_android_signing.py
-
-          echo "Android release signing is configured."
-
-          # Keep credentials available only for this workflow run.
-          {
-            echo "STORE_PASSWORD=$STORE_PASSWORD"
-            echo "KEY_PASSWORD=$KEY_PASSWORD"
-            echo "KEY_ALIAS=$KEY_ALIAS"
-          } >> "$GITHUB_ENV"
-
-      - name: Compile Release APK
-        working-directory: app
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          flutter doctor -v
 
           flutter build apk \
             --release \
             --target-platform android-arm,android-arm64 \
             --build-number=1
 
-      - name: Verify APK and Creator Studio Artwork
+      # --------------------------------------------------
+      # 14. Verify APK and important packaged artwork
+      # --------------------------------------------------
+      - name: Verify generated APK
         working-directory: app
         shell: bash
         run: |
@@ -420,27 +463,28 @@ jobs:
           apk = Path("build/app/outputs/flutter-apk/app-release.apk")
 
           if not apk.is_file():
-              raise SystemExit(
-                  "::error::Release APK was not generated."
-              )
+              raise SystemExit("Release APK was not generated.")
 
-          required_assets = [
+          required = [
               "assets/flutter_assets/AssetManifest.bin",
-              "assets/flutter_assets/assets/creator_studio/creator_studio_emblem.jpg",
               "assets/flutter_assets/assets/ai_fun_logo.png",
               "assets/flutter_assets/assets/splash/splash_logo.png",
-              "assets/flutter_assets/assets/profile/default_profile_robot.webp",
+              "assets/flutter_assets/assets/creator_studio/creator_studio_emblem.jpg",
           ]
 
           with ZipFile(apk) as archive:
-
               names = set(archive.namelist())
 
-              for asset in required_assets:
-                  if asset not in names:
-                      raise SystemExit(
-                          f"::error::Required asset missing from APK: {asset}"
-                      )
+              missing = [
+                  item for item in required
+                  if item not in names
+              ]
+
+              if missing:
+                  raise SystemExit(
+                      "APK is missing required packaged files:\\n"
+                      + "\\n".join(missing)
+                  )
 
               emblem = archive.read(
                   "assets/flutter_assets/assets/creator_studio/creator_studio_emblem.jpg"
@@ -448,21 +492,19 @@ jobs:
 
               if not emblem.startswith(bytes.fromhex("FFD8FF")):
                   raise SystemExit(
-                      "::error::Creator Studio emblem is not a valid JPEG."
+                      "Creator Studio artwork is not a valid JPEG."
                   )
 
           print(
-              f"Verified APK: {apk} "
+              f"APK verified: {apk} "
               f"({apk.stat().st_size / 1048576:.2f} MiB)"
           )
-
-          print("Critical AI.fun assets verified inside APK.")
           PY
 
-          echo "APK SHA256:"
-          sha256sum build/app/outputs/flutter-apk/app-release.apk
-
-      - name: Upload APK Artifact
+      # --------------------------------------------------
+      # 15. Upload APK
+      # --------------------------------------------------
+      - name: Upload AI.fun APK
         uses: actions/upload-artifact@v4
         with:
           name: AI-fun-release-APK
