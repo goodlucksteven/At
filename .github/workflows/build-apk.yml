@@ -72,7 +72,10 @@ jobs:
 
       - name: Install Dependencies
         working-directory: app
-        run: flutter pub get
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter pub get
 
       - name: Fix video_thumbnail Android Compatibility
         working-directory: app
@@ -148,7 +151,7 @@ jobs:
           print("video_thumbnail compileSdk 36 verified.")
           PY
 
-      - name: Fix Android Firebase Lint Compatibility
+      - name: Fix Firebase Core Release Lint Crash
         working-directory: app
         shell: bash
         run: |
@@ -157,35 +160,62 @@ jobs:
           python3 <<'PY'
           from pathlib import Path
 
-          gradle_file = Path("android/build.gradle")
+          pub_cache = Path.home() / ".pub-cache/hosted/pub.dev"
 
-          if not gradle_file.exists():
+          candidates = sorted(
+              list(pub_cache.glob("firebase_core-*/android/build.gradle")) +
+              list(pub_cache.glob("firebase_core-*/android/build.gradle.kts"))
+          )
+
+          if not candidates:
               raise SystemExit(
-                  "::error::android/build.gradle was not found"
+                  "::error::firebase_core Android Gradle file was not found."
               )
 
+          gradle_file = candidates[-1]
           content = gradle_file.read_text()
 
-          marker = "// AI_FUN_RELEASE_LINT_COMPATIBILITY_FIX"
+          marker = "AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX"
 
           if marker not in content:
-              content += """
+              if gradle_file.suffix == ".kts":
+                  fix = """
 
-          // AI_FUN_RELEASE_LINT_COMPATIBILITY_FIX
+          // AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX
           // Work around the Android Lint internal crash in firebase_core.
-          subprojects {
-              tasks.configureEach {
-                  if (name == 'lintVitalAnalyzeRelease') {
-                      enabled = false
-                  }
+          tasks.configureEach {
+              if (name == "lintVitalAnalyzeRelease") {
+                  enabled = false
+                  logger.lifecycle("AI.fun: Disabled incompatible Firebase release lint task: $path")
+              }
+          }
+          """
+              else:
+                  fix = """
+
+          // AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX
+          // Work around the Android Lint internal crash in firebase_core.
+          tasks.configureEach {
+              if (name == 'lintVitalAnalyzeRelease') {
+                  enabled = false
+                  logger.lifecycle("AI.fun: Disabled incompatible Firebase release lint task: ${path}")
               }
           }
           """
 
-          gradle_file.write_text(content)
+              content += fix
+              gradle_file.write_text(content)
 
-          print("Configured release lint compatibility workaround.")
-          print("lintVitalAnalyzeRelease will be skipped in subprojects.")
+          # Verify that the workaround is present.
+          verified = gradle_file.read_text()
+
+          if marker not in verified or "lintVitalAnalyzeRelease" not in verified:
+              raise SystemExit(
+                  "::error::Firebase lint workaround verification failed."
+              )
+
+          print(f"Updated: {gradle_file}")
+          print("Firebase Core release lint workaround verified.")
           PY
 
       - name: Configure Android Signing
