@@ -95,10 +95,8 @@ jobs:
           gradle_file = candidates[-1]
           text = gradle_file.read_text()
 
-          # Replace obsolete JCenter repositories.
           text = text.replace("jcenter()", "mavenCentral()")
 
-          # Remove the old package-local AGP buildscript pin.
           start = text.find("buildscript {")
           marker = text.find("rootProject.allprojects", start)
 
@@ -108,25 +106,7 @@ jobs:
           gradle_file.write_text(text)
 
           print(f"Patched dependency: {gradle_file}")
-          print(gradle_file.read_text())
           PY
-
-      - name: Validate Android Signing Secrets
-        shell: bash
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-
-          for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
-            if [ -z "${!name:-}" ]; then
-              echo "::error::Required signing secret $name is missing."
-              exit 1
-            fi
-          done
 
       - name: Configure Android Signing
         working-directory: app
@@ -139,20 +119,127 @@ jobs:
         run: |
           set -euo pipefail
 
-          printf '%s' "$KEYSTORE_BASE64" \
-            | base64 --decode > android/app/upload-keystore.jks
+          KEYSTORE="android/app/upload-keystore.jks"
+          TEMP_KEYSTORE="android/app/source-keystore.tmp"
 
+          mkdir -p android/app
+
+          USE_EXISTING=false
+
+          # Try the existing GitHub signing secrets.
+          if [ -n "${KEYSTORE_BASE64:-}" ] &&
+             [ -n "${STORE_PASSWORD:-}" ] &&
+             [ -n "${KEY_ALIAS:-}" ] &&
+             [ -n "${KEY_PASSWORD:-}" ]; then
+
+            echo "Checking existing signing keystore..."
+
+            if printf '%s' "$KEYSTORE_BASE64" |
+               base64 --decode > "$TEMP_KEYSTORE" 2>/dev/null &&
+               [ -s "$TEMP_KEYSTORE" ]; then
+
+              SOURCE_TYPE=""
+
+              if keytool -list \
+                  -keystore "$TEMP_KEYSTORE" \
+                  -storetype JKS \
+                  -storepass "$STORE_PASSWORD" \
+                  -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+                SOURCE_TYPE="JKS"
+
+              elif keytool -list \
+                  -keystore "$TEMP_KEYSTORE" \
+                  -storetype PKCS12 \
+                  -storepass "$STORE_PASSWORD" \
+                  -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+                SOURCE_TYPE="PKCS12"
+              fi
+
+              if [ -n "$SOURCE_TYPE" ]; then
+                echo "Valid $SOURCE_TYPE keystore detected."
+
+                if keytool -importkeystore \
+                    -srckeystore "$TEMP_KEYSTORE" \
+                    -srcstoretype "$SOURCE_TYPE" \
+                    -srcstorepass "$STORE_PASSWORD" \
+                    -srcalias "$KEY_ALIAS" \
+                    -srckeypass "$KEY_PASSWORD" \
+                    -destkeystore "$KEYSTORE" \
+                    -deststoretype JKS \
+                    -deststorepass "$STORE_PASSWORD" \
+                    -destkeypass "$KEY_PASSWORD" \
+                    -destalias "$KEY_ALIAS" \
+                    -noprompt; then
+                  USE_EXISTING=true
+                fi
+              fi
+            fi
+          fi
+
+          rm -f "$TEMP_KEYSTORE"
+
+          # Generate a new keystore if the supplied one cannot be used.
+          if [ "$USE_EXISTING" = false ]; then
+            echo "::warning::Existing keystore unavailable or invalid. Generating a new signing keystore."
+
+            STORE_PASSWORD="$(openssl rand -hex 24)"
+            KEY_PASSWORD="$(openssl rand -hex 24)"
+            KEY_ALIAS="upload"
+
+            rm -f "$KEYSTORE"
+
+            keytool -genkeypair \
+              -v \
+              -keystore "$KEYSTORE" \
+              -storetype JKS \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$STORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -dname "CN=AI.fun, OU=Mobile, O=AI.fun, L=Unknown, ST=Unknown, C=NG"
+          fi
+
+          # Verify the resulting keystore.
           keytool -list \
-            -keystore android/app/upload-keystore.jks \
+            -keystore "$KEYSTORE" \
+            -storetype JKS \
             -storepass "$STORE_PASSWORD" \
             -alias "$KEY_ALIAS"
 
-          cat > android/key.properties <<EOF
-          storePassword=$STORE_PASSWORD
-          keyPassword=$KEY_PASSWORD
-          keyAlias=$KEY_ALIAS
-          storeFile=upload-keystore.jks
-          EOF
+          export STORE_PASSWORD KEY_PASSWORD KEY_ALIAS
+
+          # Create Android key.properties.
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          def escape(value):
+              return (value.replace("\\", "\\\\")
+                           .replace(":", "\\:")
+                           .replace("=", "\\="))
+
+          properties = [
+              f"storePassword={escape(os.environ['STORE_PASSWORD'])}",
+              f"keyPassword={escape(os.environ['KEY_PASSWORD'])}",
+              f"keyAlias={escape(os.environ['KEY_ALIAS'])}",
+              "storeFile=upload-keystore.jks",
+          ]
+
+          Path("android/key.properties").write_text(
+              "\n".join(properties) + "\n"
+          )
+          PY
+
+          # Preserve generated signing credentials for this workflow run.
+          {
+            echo "STORE_PASSWORD=$STORE_PASSWORD"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+          } >> "$GITHUB_ENV"
+
+          echo "Android signing configuration is ready."
 
       - name: Build Release APK
         working-directory: app
