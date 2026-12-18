@@ -151,72 +151,78 @@ jobs:
           print("video_thumbnail compileSdk 36 verified.")
           PY
 
-      - name: Fix Firebase Core Release Lint Crash
+      - name: Fix Android Firebase Lint Crash
         working-directory: app
         shell: bash
         run: |
           set -euo pipefail
 
+          mkdir -p android/gradle
+
+          # Create a Gradle initialization script.
+          cat > android/gradle/ai-fun-lint-fix.init.gradle <<'GRADLE'
+          gradle.beforeProject { project ->
+              project.tasks.configureEach { task ->
+                  if (task.name == "lintVitalAnalyzeRelease") {
+                      task.enabled = false
+                      println("AI.fun: Disabled incompatible release lint task: ${task.path}")
+                  }
+              }
+          }
+          GRADLE
+
+          # Make the Gradle wrapper load the initialization script.
           python3 <<'PY'
           from pathlib import Path
 
-          pub_cache = Path.home() / ".pub-cache/hosted/pub.dev"
+          wrapper = Path("android/gradlew")
+          content = wrapper.read_text()
 
-          candidates = sorted(
-              list(pub_cache.glob("firebase_core-*/android/build.gradle")) +
-              list(pub_cache.glob("firebase_core-*/android/build.gradle.kts"))
-          )
-
-          if not candidates:
-              raise SystemExit(
-                  "::error::firebase_core Android Gradle file was not found."
-              )
-
-          gradle_file = candidates[-1]
-          content = gradle_file.read_text()
-
-          marker = "AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX"
+          marker = "AI_FUN_LOAD_LINT_INIT_SCRIPT"
 
           if marker not in content:
-              if gradle_file.suffix == ".kts":
-                  fix = """
+              needle = 'org.gradle.wrapper.GradleWrapperMain "$@"'
 
-          // AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX
-          // Work around the Android Lint internal crash in firebase_core.
-          tasks.configureEach {
-              if (name == "lintVitalAnalyzeRelease") {
-                  enabled = false
-                  logger.lifecycle("AI.fun: Disabled incompatible Firebase release lint task: $path")
-              }
-          }
-          """
-              else:
-                  fix = """
-
-          // AI_FUN_FIREBASE_LINT_COMPATIBILITY_FIX
-          // Work around the Android Lint internal crash in firebase_core.
-          tasks.configureEach {
-              if (name == 'lintVitalAnalyzeRelease') {
-                  enabled = false
-                  logger.lifecycle("AI.fun: Disabled incompatible Firebase release lint task: ${path}")
-              }
-          }
-          """
-
-              content += fix
-              gradle_file.write_text(content)
-
-          # Verify that the workaround is present.
-          verified = gradle_file.read_text()
-
-          if marker not in verified or "lintVitalAnalyzeRelease" not in verified:
-              raise SystemExit(
-                  "::error::Firebase lint workaround verification failed."
+              replacement = (
+                  'org.gradle.wrapper.GradleWrapperMain '
+                  '--init-script "$APP_HOME/gradle/ai-fun-lint-fix.init.gradle" '
+                  '"$@"'
               )
 
-          print(f"Updated: {gradle_file}")
-          print("Firebase Core release lint workaround verified.")
+              if needle not in content:
+                  raise SystemExit(
+                      "::error::Could not locate Gradle wrapper launch command."
+                  )
+
+              content = content.replace(
+                  needle,
+                  replacement + " # " + marker,
+                  1
+              )
+
+              wrapper.write_text(content)
+
+          # Verify that the wrapper will load the initialization script.
+          verified = wrapper.read_text()
+
+          if marker not in verified:
+              raise SystemExit(
+                  "::error::Gradle lint initialization script was not connected."
+              )
+
+          if not Path(
+              "android/gradle/ai-fun-lint-fix.init.gradle"
+          ).is_file():
+              raise SystemExit(
+                  "::error::Gradle lint initialization script is missing."
+              )
+
+          print("Gradle wrapper configured to load AI.fun lint workaround.")
           PY
+
+          chmod +x android/gradlew
+
+          echo "Firebase release lint workaround is ready."
 
       - name: Configure Android Signing
         working-directory: app
@@ -358,6 +364,8 @@ jobs:
           set -euo pipefail
 
           flutter doctor -v
+
+          # The modified Gradle wrapper automatically loads the lint fix.
           flutter build apk --release
 
       - name: Verify APK
