@@ -1,4 +1,3 @@
-
 name: AI.fun APK Builder
 
 on:
@@ -54,15 +53,12 @@ jobs:
 
       # 4. Set up Flutter
       - name: Set up Flutter
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
       # 5. Validate Python preparation scripts
-      # The old regex-based MainActivity patch is removed.
-      # MainActivity compatibility must be handled by the
-      # source preparation script, not by rewriting Python code.
       - name: Validate Android preparation scripts
         working-directory: app
         shell: bash
@@ -71,6 +67,7 @@ jobs:
 
           required_scripts=(
             scripts/configure_admob.py
+            scripts/configure_upload_notifications.py
             scripts/circleci_prepare_android.sh
             scripts/configure_android_signing.py
             scripts/patch_video_player_scrubbing.py
@@ -85,6 +82,7 @@ jobs:
 
           python3 -m py_compile \
             scripts/configure_admob.py \
+            scripts/configure_upload_notifications.py \
             scripts/configure_android_signing.py \
             scripts/patch_video_player_scrubbing.py
 
@@ -98,7 +96,43 @@ jobs:
           set -euo pipefail
           bash scripts/circleci_prepare_android.sh
 
-      # 7. Install dependencies and prepare plugins
+      # 7. Verify generated MainActivity compatibility
+      - name: Verify MainActivity configuration
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          candidates = list(
+              Path("android/app/src/main/kotlin").rglob("MainActivity.kt")
+          )
+
+          if not candidates:
+              raise SystemExit("Generated MainActivity.kt was not found.")
+
+          for path in candidates:
+              source = path.read_text(encoding="utf-8")
+
+              matches = re.findall(
+                  r"override\s+fun\s+configureFlutterEngine\s*\(",
+                  source
+              )
+
+              print(f"{path}: {len(matches)} configureFlutterEngine override(s)")
+
+              if len(matches) > 1:
+                  raise SystemExit(
+                      f"Duplicate configureFlutterEngine overrides found in {path}"
+                  )
+
+          print("MainActivity compatibility check completed.")
+          PY
+
+      # 8. Install dependencies and prepare plugins
       - name: Install dependencies and prepare Android plugins
         working-directory: app
         shell: bash
@@ -194,7 +228,7 @@ jobs:
           dart run flutter_launcher_icons
           dart run flutter_native_splash:create
 
-      # 8. Verify application assets
+      # 9. Verify application assets
       - name: Verify required application assets
         working-directory: app
         shell: bash
@@ -226,7 +260,7 @@ jobs:
           print("Required AI.fun assets verified.")
           PY
 
-      # 9. Dart static analysis
+      # 10. Dart static analysis
       - name: Analyze critical application code
         working-directory: app
         shell: bash
@@ -239,7 +273,7 @@ jobs:
             lib/video_export_engine_io.dart \
             lib/feed_media_cache_io.dart
 
-      # 10. Prepare Android release signing
+      # 11. Prepare Android release signing
       - name: Prepare Android release signing
         working-directory: app
         shell: bash
@@ -307,7 +341,7 @@ jobs:
 
           echo "Android signing credentials prepared."
 
-      # 11. Configure generated Android Gradle signing
+      # 12. Configure generated Android Gradle signing
       - name: Configure release signing
         working-directory: app
         shell: bash
@@ -315,7 +349,7 @@ jobs:
           set -euo pipefail
           python3 scripts/configure_android_signing.py
 
-      # 12. Install Android NDK
+      # 13. Install Android NDK
       - name: Install Android NDK with retry
         shell: bash
         run: |
@@ -353,7 +387,7 @@ jobs:
 
           test -d "$SDK_ROOT/ndk/28.2.13676358"
 
-      # 13. Build release APK
+      # 14. Build release APK
       - name: Build AI.fun release APK
         working-directory: app
         shell: bash
@@ -365,7 +399,7 @@ jobs:
             --target-platform android-arm,android-arm64 \
             --build-number="${GITHUB_RUN_NUMBER}"
 
-      # 14. Verify APK and packaged artwork
+      # 15. Verify APK and packaged artwork
       - name: Verify generated APK
         working-directory: app
         shell: bash
@@ -417,7 +451,7 @@ jobs:
           )
           PY
 
-      # 15. Upload APK artifact
+      # 16. Upload APK artifact
       - name: Upload AI.fun APK
         uses: actions/upload-artifact@v4
         with:
@@ -425,4 +459,3 @@ jobs:
           path: app/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
-          
